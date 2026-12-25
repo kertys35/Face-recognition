@@ -11,14 +11,18 @@ import streamlit as st
 import matplotlib as plt
 from huggingface_hub import hf_hub_download
 from keras.models import load_model
+from ultralytics import YOLO
 import os
-import pickle
+import torch
+from transformers import AutoImageProcessor, AutoModelForImageClassification
+
 
 _detector = None  # detector для mediapipe
 _cascade = None # haar cascade
 _detector_FER = FER(mtcnn=False) # detector для FER
 _dlib_hog_detector = None # dlib hog 
 _dlib_cnn_detector = None # dlib cnn 
+_yolo_face_model = None
 
 # ДЕТЕКЦИЯ ЛИЦ
 
@@ -127,6 +131,26 @@ def detect_dlib(image, upsampling=1, use_cnn=False, cnn_threshold=0.0):
 
     return boxes
 
+# YOLO-face
+
+def _get_yolo_face_model(model_path="yolov8n-face.pt"):
+    global _yolo_face_model
+    if _yolo_face_model is None:
+        _yolo_face_model = YOLO(model_path)
+    return _yolo_face_model
+
+def detect_yolo_face(image, conf=0.25, imgsz=640):
+
+    model = _get_yolo_face_model()
+    results = model.predict(image, conf=conf, imgsz=imgsz, verbose=False)
+    
+    boxes = []
+    for r in results:
+        for box in r.boxes:
+            x1, y1, x2, y2 = box.xyxy[0].tolist()
+            boxes.append((int(x1), int(y1), int(x2), int(y2)))
+    return boxes
+
 # ЭМОЦИИ: (эмоция, уверенность) 
 
 # Deepface
@@ -178,23 +202,29 @@ def emotion_fer(image, face_box):
     confidence = float(emotions[dominant]) * 100
     return dominant, confidence
                       
-_emotion_cnn_model = None #своя cnn
+_emotion_vit_model = None
+_emotion_vit_processor = None  #своя cnn
 
 EMOTION_CNN_LABELS = {0: "angry", 1: "disgust", 2: "fear", 3: "happy",
                       4: "neutral", 5: "sad", 6: "surprise"}
 
+
+
 # Сверточная сеть для определения эмоций
-def _get_emotion_cnn():
-    global _emotion_cnn_model
-    if _emotion_cnn_model is None:
-        model_path = hf_hub_download(
-            repo_id="lokeshkumar79/facial-emotion-recognition",
-            filename="finalfacialemotionmodel.keras",
+def _get_emotion_vit():
+    global _emotion_vit_model, _emotion_vit_processor
+    if _emotion_vit_model is None:
+        model_name = "kertys/vit-fer2013-emotion"
+        _emotion_vit_processor = AutoImageProcessor.from_pretrained(model_name)
+        _emotion_vit_model = AutoModelForImageClassification.from_pretrained(
+            model_name, device_map="auto"
         )
-        _emotion_cnn_model = load_model(model_path)
-    return _emotion_cnn_model
+        _emotion_vit_model.eval()
+    return _emotion_vit_processor, _emotion_vit_model
+
 
 def emotion_cnn(image, face_box):
+
     x1, y1, x2, y2 = map(int, face_box)
     h, w = image.shape[:2]
     x1, x2 = max(0, min(x1, w)), max(0, min(x2, w))
@@ -202,17 +232,29 @@ def emotion_cnn(image, face_box):
     if x2 <= x1 or y2 <= y1:
         return None, 0.0
 
+    # Вырезание области лица и преобразование BGR -> RGB
     crop = image[y1:y2, x1:x2]
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    face = cv2.resize(gray, (48, 48))
-    face = face.reshape(1, 48, 48, 1) / 255.0
+    crop_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
 
-    model = _get_emotion_cnn()
-    preds = model.predict(face, verbose=0)[0]
-    idx = int(np.argmax(preds))
-    label = EMOTION_CNN_LABELS[idx]
-    confidence = float(preds[idx]) * 100
+    # Предобработка через AutoImageProcessor
+    processor, model = _get_emotion_vit()
+    inputs = processor(images=crop_rgb, return_tensors="pt")
+    inputs = {k: v.to(model.device) for k, v in inputs.items()}
+
+    # Инференс
+    with torch.no_grad():
+        logits = model(**inputs).logits
+
+    # Softmax для получения вероятностей
+    probs = torch.softmax(logits, dim=-1)[0]
+    idx = int(torch.argmax(probs).item())
+    confidence = float(probs[idx].item()) * 100
+
+    # Получить название метки из конфигурации модели
+    label = model.config.id2label.get(idx, str(idx))
+
     return label, confidence
+
 
 # Результаты
 def benchmark(detector_fn, emotion_fn, image, ground_truth=None):
@@ -283,11 +325,13 @@ DETECTORS = {
     "FaceRecognition (CNN)": lambda img: detect_face_recognition(img, model="cnn"),
     "dlib (HOG)": lambda img: detect_dlib(img, use_cnn=False),
     "dlib (CNN)": lambda img: detect_dlib(img, use_cnn=True),
+    "YOLO-face": detect_yolo_face
 }
 EMOTIONS = {
     "DeepFace": emotion_deepface, 
     "FER": emotion_fer,
-    "CNN (FER-2013)": emotion_cnn}
+    "CNN (FER-2013)": emotion_cnn
+}
 
 # Интерфейс
 st.title("Программа распознавания эмоций")
